@@ -92,20 +92,24 @@ namespace SCIMServer.DataAccess
                 using var connection = new SqlConnection(_config.ConnectionString);
                 await connection.OpenAsync();
                 await RunInitialSchemaAsync(connection);
+
+                // The bootstrap script only brings a new database to version 1. Re-read the
+                // schema so the migrations below run in this same pass; otherwise a new
+                // install is left without the later tables (PortalAdmins, Tenants, ...)
+                // until the next start, and the setup wizard fails creating the admin.
+                analysis = await migrator.AnalyzeSchemaAsync();
+            }
+
+            // Apply any pending migrations
+            var migrations = migrator.GetRequiredMigrations(analysis);
+            if (migrations.Any())
+            {
+                _logger.LogInformation($"Found {migrations.Count} migrations to apply");
+                await migrator.ApplyMigrationsAsync(migrations);
             }
             else
             {
-                // Apply any pending migrations
-                var migrations = migrator.GetRequiredMigrations(analysis);
-                if (migrations.Any())
-                {
-                    _logger.LogInformation($"Found {migrations.Count} migrations to apply");
-                    await migrator.ApplyMigrationsAsync(migrations);
-                }
-                else
-                {
-                    _logger.LogInformation("Database schema is up to date");
-                }
+                _logger.LogInformation("Database schema is up to date");
             }
         }
 
