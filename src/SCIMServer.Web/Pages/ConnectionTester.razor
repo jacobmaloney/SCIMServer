@@ -92,6 +92,10 @@
                         <input id="ctProxy" type="checkbox" class="form-check-input" @bind="useSystemProxy" disabled="@running" />
                         <label class="form-check-label" for="ctProxy">Use this machine's proxy settings</label>
                     </div>
+                    <div class="form-check">
+                        <input id="ctHide" type="checkbox" class="form-check-input" @bind="hideRecordContents" disabled="@running" />
+                        <label class="form-check-label" for="ctHide">Hide record contents (show attribute names only)</label>
+                    </div>
                 </div>
                 <div class="col-md-4 d-flex gap-2">
                     <button class="btn btn-primary flex-grow-1" @onclick="RunAsync"
@@ -187,6 +191,7 @@
     private int timeoutSeconds = 20;
     private bool ignoreCertificateErrors;
     private bool useSystemProxy = true;
+    private bool hideRecordContents = true;
 
     private bool running;
     private string currentStep = "";
@@ -222,7 +227,8 @@
                     Scope = scope,
                     TimeoutSeconds = timeoutSeconds,
                     IgnoreCertificateErrors = ignoreCertificateErrors,
-                    UseSystemProxy = useSystemProxy
+                    UseSystemProxy = useSystemProxy,
+                    HideRecordContents = hideRecordContents
                 },
                 onStepStarted: async name =>
                 {
@@ -252,22 +258,14 @@
 
     private void SetVerdict()
     {
-        var firstFailure = steps.FirstOrDefault(s => s.Outcome == ScimProbeOutcome.Failed);
-        if (firstFailure != null)
+        var (outcome, text) = ScimProbeReport.Summarize(steps);
+        verdict = text;
+        verdictClass = outcome switch
         {
-            verdict = $"Failed at: {firstFailure.Name}. Every step before it worked.";
-            verdictClass = "alert-danger";
-        }
-        else if (steps.Any(s => s.Outcome == ScimProbeOutcome.Warning))
-        {
-            verdict = "Connected, with warnings. Read the steps marked Warning.";
-            verdictClass = "alert-warning";
-        }
-        else
-        {
-            verdict = "Every step passed. This machine can reach the system and read from it with this credential.";
-            verdictClass = "alert-success";
-        }
+            ScimProbeOutcome.Failed => "alert-danger",
+            ScimProbeOutcome.Warning => "alert-warning",
+            _ => "alert-success"
+        };
     }
 
     private void Cancel() => cts?.Cancel();

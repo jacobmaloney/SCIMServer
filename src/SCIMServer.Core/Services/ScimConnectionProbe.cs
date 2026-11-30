@@ -48,6 +48,13 @@ namespace SCIMServer.Core.Services
 
         /// <summary>Send the HTTP requests through the machine's configured proxy, as most products do.</summary>
         public bool UseSystemProxy { get; set; } = true;
+
+        /// <summary>
+        /// Keep what is inside the records out of the result: a list answer is shown as
+        /// attribute names and value kinds only, and no record is named. On by default
+        /// because the records of an HR or directory system are personal data.
+        /// </summary>
+        public bool HideRecordContents { get; set; } = true;
     }
 
     public class ScimProbeStep
@@ -57,7 +64,10 @@ namespace SCIMServer.Core.Services
         public ScimProbeOutcome Outcome { get; set; } = ScimProbeOutcome.Passed;
         public long ElapsedMs { get; set; }
         public int? StatusCode { get; set; }
-        public List<string> Details { get; } = new();
+        public List<string> Details { get; set; } = new();
+
+        /// <summary>Response headers of an HTTP step (cookies left out). Providers put the request id their support asks for here.</summary>
+        public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public string? Body { get; set; }
     }
 
@@ -71,6 +81,7 @@ namespace SCIMServer.Core.Services
     {
         private const int MaxBodyCharacters = 6000;
         private const int DiscoveryCallCount = 3; // ServiceProviderConfig, Schemas, ResourceTypes
+        private const string IgnoredPagingPrefix = "The server ignored";
 
         public async Task<List<ScimProbeStep>> RunAsync(
             ScimProbeRequest request,
@@ -327,6 +338,7 @@ namespace SCIMServer.Core.Services
                             var text = await response.Content.ReadAsStringAsync(token);
                             step.StatusCode = (int)response.StatusCode;
                             step.Details.Add($"HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
+                            CopyHeaders(response, step);
 
                             if (!response.IsSuccessStatusCode)
                             {
@@ -375,11 +387,12 @@ namespace SCIMServer.Core.Services
             var firstPages = new List<PageInfo>();
             var pagingQueued = false;
 
-            var calls = new List<(string Name, string Path, Func<JsonElement, IEnumerable<string>> Summarize)>
+            var hide = request.HideRecordContents;
+            var calls = new List<(string Name, string Path, bool Records, Func<JsonElement, IEnumerable<string>> Summarize)>
             {
-                ("ServiceProviderConfig", "/ServiceProviderConfig", SummarizeServiceProviderConfig),
-                ("Schemas", "/Schemas", e => SummarizeList(e, "schema", "id")),
-                ("ResourceTypes", "/ResourceTypes", e =>
+                ("ServiceProviderConfig", "/ServiceProviderConfig", false, SummarizeServiceProviderConfig),
+                ("Schemas", "/Schemas", false, e => SummarizeList(e, "schema", "id")),
+                ("ResourceTypes", "/ResourceTypes", false, e =>
                 {
                     resourceTypes.AddRange(ReadResourceTypes(e));
                     return SummarizeList(e, "resource type", "name");
@@ -418,8 +431,13 @@ namespace SCIMServer.Core.Services
                         if (response.Headers.Location != null) step.Details.Add($"Redirects to: {response.Headers.Location}");
                         if (response.Headers.WwwAuthenticate.Count > 0) step.Details.Add($"Server asks for: {string.Join(", ", response.Headers.WwwAuthenticate.Select(h => h.ToString()))}");
                         if (response.Headers.RetryAfter != null) step.Details.Add($"Retry-After: {response.Headers.RetryAfter}");
+                        CopyHeaders(response, step);
 
-                        step.Body = Truncate(Pretty(text));
+                        // An error answer is kept as sent (it is the provider's message, not a
+                        // record). A successful list of records is reduced to its shape.
+                        var hideThis = hide && call.Records && response.IsSuccessStatusCode;
+                        step.Body = Truncate(hideThis ? HideRecordValues(text) : Pretty(text));
+                        if (hideThis) step.Details.Add("Record contents are hidden: the answer below shows attribute names and value kinds only.");
 
                         if (!response.IsSuccessStatusCode)
                         {
@@ -431,7 +449,12 @@ namespace SCIMServer.Core.Services
                         try
                         {
                             using var doc = JsonDocument.Parse(text);
-                            foreach (var line in call.Summarize(doc.RootElement)) step.Details.Add(line);
+                            foreach (var line in call.Summarize(doc.RootElement))
+                            {
+                                step.Details.Add(line);
+                                // Answered, but in a way that breaks a client paging this way.
+                                if (line.StartsWith(IgnoredPagingPrefix, StringComparison.Ordinal)) step.Outcome = ScimProbeOutcome.Warning;
+                            }
                         }
                         catch (JsonException)
                         {
@@ -447,10 +470,10 @@ namespace SCIMServer.Core.Services
                     foreach (var type in resourceTypes)
                     {
                         var listed = type;
-                        calls.Add(($"List {listed.Name}", WithQuery(listed.Endpoint, "startIndex=1&count=1"), e =>
+                        calls.Add(($"List {listed.Name}", WithQuery(listed.Endpoint, "startIndex=1&count=1"), true, e =>
                         {
                             firstPages.Add(ReadPage(listed.Name, listed.Endpoint, e));
-                            return SummarizeResources(e).ToList();
+                            return SummarizeResources(e, hide).ToList();
                         }));
                     }
                 }
@@ -464,12 +487,12 @@ namespace SCIMServer.Core.Services
                     if (sample != null)
                     {
                         calls.Add(($"Page 2 by startIndex ({sample.Name})",
-                            WithQuery(sample.Endpoint, $"startIndex={sample.Count + 1}&count=1"),
+                            WithQuery(sample.Endpoint, $"startIndex={sample.Count + 1}&count=1"), true,
                             e => ComparePages(sample, ReadPage(sample.Name, sample.Endpoint, e), byCursor: false).ToList()));
                         if (!string.IsNullOrEmpty(sample.NextCursor))
                         {
                             calls.Add(($"Page 2 by cursor ({sample.Name})",
-                                WithQuery(sample.Endpoint, $"cursor={Uri.EscapeDataString(sample.NextCursor)}&count=1"),
+                                WithQuery(sample.Endpoint, $"cursor={Uri.EscapeDataString(sample.NextCursor)}&count=1"), true,
                                 e => ComparePages(sample, ReadPage(sample.Name, sample.Endpoint, e), byCursor: true).ToList()));
                         }
                     }
@@ -510,16 +533,127 @@ namespace SCIMServer.Core.Services
             return step;
         }
 
-        /// <summary>The exception and its causes, innermost detail included, without stack traces.</summary>
+        /// <summary>
+        /// The exception and its causes, innermost detail included, without stack traces.
+        /// Each line carries the codes a network or provider support team asks for: the
+        /// socket error and its number, the HTTP failure class, and the Windows error number.
+        /// </summary>
         private static IEnumerable<string> Describe(Exception ex)
         {
             var seen = new HashSet<string>();
             for (Exception? current = ex; current != null; current = current.InnerException)
             {
-                var text = current is SocketException socket
-                    ? $"{socket.SocketErrorCode}: {socket.Message}"
-                    : $"{current.GetType().Name}: {current.Message}";
-                if (seen.Add(current.Message)) yield return text;
+                string text;
+                switch (current)
+                {
+                    case SocketException socket:
+                        text = $"{socket.SocketErrorCode} (socket error {(int)socket.SocketErrorCode}): {socket.Message}";
+                        break;
+                    case HttpRequestException http:
+                        text = $"HttpRequestException ({http.HttpRequestError}): {http.Message}";
+                        break;
+                    case System.Security.Authentication.AuthenticationException:
+                        text = $"TLS failure: {current.Message}";
+                        break;
+                    case System.ComponentModel.Win32Exception win32:
+                        text = $"Windows error {win32.NativeErrorCode} (0x{win32.NativeErrorCode:X8}): {win32.Message}";
+                        break;
+                    default:
+                        text = $"{current.GetType().Name}: {current.Message}";
+                        break;
+                }
+                if (seen.Add(text)) yield return text;
+            }
+        }
+
+        private static void CopyHeaders(HttpResponseMessage response, ScimProbeStep step)
+        {
+            foreach (var header in response.Headers.Concat(response.Content.Headers))
+            {
+                // A cookie can be a session credential; nothing else in a response is.
+                if (header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase)) continue;
+                step.Headers[header.Key] = string.Join(", ", header.Value);
+            }
+        }
+
+        /// <summary>
+        /// A list answer with every value inside the records replaced by its kind, so the
+        /// shape can be read and shared without any person's data. The envelope (totals,
+        /// cursors) and the schema names are kept: they describe the server, not a person.
+        /// Only the first record is shown; the rest are counted.
+        /// </summary>
+        public static string HideRecordValues(string json)
+        {
+            JsonDocument doc;
+            try { doc = JsonDocument.Parse(json); }
+            catch (JsonException) { return json; }   // not JSON: a web page or plain text, shown as sent
+
+            using (doc)
+            using (var buffer = new MemoryStream())
+            {
+                using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
+                {
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        writer.WriteStartObject();
+                        foreach (var property in root.EnumerateObject())
+                        {
+                            writer.WritePropertyName(property.Name);
+                            if (property.Name.Equals("Resources", StringComparison.OrdinalIgnoreCase))
+                                WriteHidden(writer, property.Value);
+                            else
+                                property.Value.WriteTo(writer);
+                        }
+                        writer.WriteEndObject();
+                    }
+                    else
+                    {
+                        WriteHidden(writer, root);
+                    }
+                }
+                return Encoding.UTF8.GetString(buffer.ToArray());
+            }
+        }
+
+        private static void WriteHidden(Utf8JsonWriter writer, JsonElement value, string? name = null)
+        {
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    writer.WriteStartObject();
+                    foreach (var property in value.EnumerateObject())
+                    {
+                        writer.WritePropertyName(property.Name);
+                        WriteHidden(writer, property.Value, property.Name);
+                    }
+                    writer.WriteEndObject();
+                    break;
+                case JsonValueKind.Array:
+                    writer.WriteStartArray();
+                    var length = value.GetArrayLength();
+                    if (length > 0)
+                    {
+                        WriteHidden(writer, value[0], name);
+                        if (length > 1) writer.WriteStringValue($"(and {length - 1:N0} more, not shown)");
+                    }
+                    writer.WriteEndArray();
+                    break;
+                case JsonValueKind.String:
+                    // Schema names identify the kind of record, never a person.
+                    if (string.Equals(name, "schemas", StringComparison.OrdinalIgnoreCase)) value.WriteTo(writer);
+                    else writer.WriteStringValue($"(text, {value.GetString()!.Length} characters)");
+                    break;
+                case JsonValueKind.Number:
+                    writer.WriteStringValue("(number)");
+                    break;
+                case JsonValueKind.True:
+                case JsonValueKind.False:
+                    writer.WriteStringValue("(true or false)");
+                    break;
+                default:
+                    writer.WriteNullValue();
+                    break;
             }
         }
 
@@ -632,7 +766,7 @@ namespace SCIMServer.Core.Services
             }
             else if (second.FirstId == first.FirstId)
             {
-                yield return $"The server ignored {method} and sent the first page again (same first record).";
+                yield return $"{IgnoredPagingPrefix} {method} and sent the first page again (same first record).";
                 yield return $"A client that pages by {method} will receive the same {first.Count} records over and over and never reach the end.";
             }
             else
@@ -643,7 +777,7 @@ namespace SCIMServer.Core.Services
             }
         }
 
-        private static IEnumerable<string> SummarizeResources(JsonElement root)
+        private static IEnumerable<string> SummarizeResources(JsonElement root, bool hideContents)
         {
             if (TryGet(root, "totalResults", out var total)) yield return $"Total the server reports: {total}";
             else yield return "The server does not report a total (no totalResults), so a client cannot know in advance how many records exist.";
@@ -659,7 +793,7 @@ namespace SCIMServer.Core.Services
                     var label = new[] { "userName", "displayName", "name", "id" }
                         .Select(key => TryGet(first, key, out var node) && node.ValueKind == JsonValueKind.String ? node.GetString() : null)
                         .FirstOrDefault(value => !string.IsNullOrEmpty(value)) ?? "(no name or id)";
-                    yield return $"First item returned: {label}";
+                    if (!hideContents) yield return $"First item returned: {label}";
                     yield return "Attributes on that item: " + string.Join(", ", first.EnumerateObject().Select(p => p.Name));
                 }
                 else
